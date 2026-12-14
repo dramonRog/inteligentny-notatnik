@@ -31,6 +31,11 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
 SCHEMA_VERSION = len(MIGRATIONS)
 
 
+def _casefold(value: object) -> str | None:
+    """Funkcja SQL casefold(): porównania bez wielkości liter, także dla polskich znaków."""
+    return value.casefold() if isinstance(value, str) else None
+
+
 class SchemaVersionError(Exception):
     """Baza ma nowszą wersję schematu niż obsługiwana przez aplikację."""
 
@@ -48,6 +53,8 @@ class Database:
         try:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys = ON")
+            # Wbudowane LOWER()/LIKE w SQLite ignorują wielkość liter tylko dla ASCII (np. nie dla "Ż").
+            connection.create_function("casefold", 1, _casefold, deterministic=True)
             yield connection
         finally:
             connection.close()

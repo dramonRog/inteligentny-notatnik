@@ -60,6 +60,24 @@ class NoteRepository:
             rows = connection.execute(f"{_SELECT_NOTE} ORDER BY updated_at DESC, id DESC").fetchall()
         return [_row_to_note(row) for row in rows]
 
+    def search(self, phrase: str) -> list[Note]:
+        """Zwraca notatki, których tytuł lub treść zawiera frazę (bez względu na wielkość liter).
+
+        Pusta fraza zwraca wszystkie notatki. Używamy instr() zamiast LIKE, więc znaki
+        % i _ we frazie są traktowane dosłownie i nie wymagają escapowania.
+        """
+        needle = phrase.strip().casefold()
+        if not needle:
+            return self.list_all()
+        with self._database.connect() as connection:
+            rows = connection.execute(
+                f"""{_SELECT_NOTE}
+                WHERE instr(casefold(title), ?) > 0 OR instr(casefold(content), ?) > 0
+                ORDER BY updated_at DESC, id DESC""",
+                (needle, needle),
+            ).fetchall()
+        return [_row_to_note(row) for row in rows]
+
     def update(self, note_id: int, title: str, content: str) -> Note:
         clean_title, clean_content = _validate(title, content)
         now = self._timestamp()
