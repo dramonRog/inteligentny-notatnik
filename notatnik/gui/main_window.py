@@ -30,7 +30,9 @@ class MainWindow:
 
         self._build_layout()
         self._bind_shortcuts()
+        root.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh_list()
+        self._update_buttons()
 
     # --- API okna ---------------------------------------------------------------
 
@@ -131,12 +133,16 @@ class MainWindow:
         buttons.grid(row=5, column=0, sticky=tk.EW, pady=(PADDING, 0))
         ttk.Button(buttons, text="Nowa (Ctrl+N)", command=self.new_note).pack(side=tk.LEFT)
         ttk.Button(buttons, text="Zapisz (Ctrl+S)", command=self.save_note).pack(side=tk.RIGHT)
+        ttk.Button(buttons, text="Anuluj zmiany", command=self.cancel_changes).pack(side=tk.RIGHT, padx=(0, PADDING))
+        self.delete_button = ttk.Button(buttons, text="Usuń", command=self.delete_note)
+        self.delete_button.pack(side=tk.RIGHT, padx=(0, PADDING))
 
     def _bind_shortcuts(self) -> None:
         for sequence in ("<Control-n>", "<Control-N>"):
             self.root.bind(sequence, lambda _event: self._run_shortcut(self.new_note))
         for sequence in ("<Control-s>", "<Control-S>"):
             self.root.bind(sequence, lambda _event: self._run_shortcut(self.save_note))
+        self.notes_tree.bind("<Delete>", lambda _event: self._run_shortcut(self.delete_note))
 
     def _run_shortcut(self, action) -> str:
         action()
@@ -146,13 +152,15 @@ class MainWindow:
 
     def new_note(self) -> None:
         """Czyści formularz, aby wpisać nową notatkę."""
+        if not self._confirm_discard_changes():
+            return
         self.notes_tree.selection_remove(*self.notes_tree.selection())
         self._clear_form()
         self._details_text.set("Nowa notatka (jeszcze niezapisana)")
         self.title_entry.focus_set()
 
-    def save_note(self) -> None:
-        """Dodaje nową notatkę albo zapisuje zmiany w otwartej."""
+    def save_note(self) -> bool:
+        """Dodaje nową notatkę albo zapisuje zmiany w otwartej; zwraca True po udanym zapisie."""
         title = self.title_entry.get()
         content = self.content_text.get("1.0", "end-1c")
         try:
@@ -165,37 +173,122 @@ class MainWindow:
         except NoteValidationError as error:
             messagebox.showwarning("Nie można zapisać", str(error), parent=self.root)
             self._focus_field(error.field)
-            return
+            return False
         except NoteNotFoundError:
             messagebox.showwarning("Notatka", "Ta notatka została usunięta. Lista zostanie odświeżona.", parent=self.root)
-            self.refresh_list()
             self._clear_form()
-            return
+            self.refresh_list()
+            return False
         except sqlite3.Error as error:
             self._show_error("Nie można zapisać notatki.", error)
-            return
+            return False
 
-        self.refresh_list(select_id=saved.id)
         self._show_note(saved)
+        self.refresh_list(select_id=saved.id)
         self.set_status(message)
+        return True
+
+    def cancel_changes(self) -> None:
+        """Przywraca formularz do ostatnio zapisanej wersji (po potwierdzeniu)."""
+        if not self._has_unsaved_changes():
+            self.set_status("Brak zmian do anulowania.")
+            return
+        if not messagebox.askyesno(
+            "Anuluj zmiany", "Odrzucić niezapisane zmiany?", default=messagebox.NO, parent=self.root
+        ):
+            return
+        if self.current_note is None:
+            self._clear_form()
+            self._details_text.set("Nowa notatka (jeszcze niezapisana)")
+        else:
+            self._show_note(self.current_note)
+        self.set_status("Odrzucono niezapisane zmiany.")
+
+    def delete_note(self) -> None:
+        """Usuwa otwartą notatkę po potwierdzeniu przez użytkownika."""
+        note = self.current_note
+        if note is None:
+            return
+        if not messagebox.askyesno(
+            "Usuń notatkę",
+            f"Czy na pewno usunąć notatkę „{note.title}”?\n\nTej operacji nie można cofnąć.",
+            icon=messagebox.WARNING,
+            default=messagebox.NO,
+            parent=self.root,
+        ):
+            return
+        try:
+            self.repository.delete(note.id)
+        except NoteNotFoundError:
+            pass  # notatki już nie ma - cel operacji został osiągnięty
+        except sqlite3.Error as error:
+            self._show_error("Nie można usunąć notatki.", error)
+            return
+        self._clear_form()
+        self.refresh_list()
+        self.set_status(f"Usunięto notatkę „{note.title}”.")
+
+    def close(self) -> None:
+        """Zamyka okno; przy niezapisanych zmianach pyta, co z nimi zrobić."""
+        if self._confirm_discard_changes():
+            self.root.destroy()
 
     # --- obsługa zdarzeń -------------------------------------------------------
 
     def _on_note_selected(self, _event: tk.Event) -> None:
         note_id = self._selected_note_id()
-        if note_id is None:
+        if note_id is None or (self.current_note is not None and note_id == self.current_note.id):
             return
+        if not self._confirm_discard_changes():
+            self._restore_selection()
+            return
+        self._open_note(note_id)
+
+    def _open_note(self, note_id: int) -> None:
         try:
             note = self.repository.get(note_id)
         except NoteNotFoundError:
-            messagebox.showwarning("Notatka", "Ta notatka już nie istnieje. Lista zostanie odświeżona.")
-            self.refresh_list()
+            messagebox.showwarning("Notatka", "Ta notatka już nie istnieje. Lista zostanie odświeżona.", parent=self.root)
             self._clear_form()
+            self.refresh_list()
             return
         except sqlite3.Error as error:
             self._show_error("Nie można wczytać notatki.", error)
             return
         self._show_note(note)
+        if self._selected_note_id() != note.id:
+            self.notes_tree.selection_set(str(note.id))
+
+    # --- niezapisane zmiany ----------------------------------------------------
+
+    def _has_unsaved_changes(self) -> bool:
+        title = self.title_entry.get()
+        content = self.content_text.get("1.0", "end-1c")
+        if self.current_note is None:
+            return bool(title.strip() or content.strip())
+        return title.strip() != self.current_note.title or content != self.current_note.content
+
+    def _confirm_discard_changes(self) -> bool:
+        """True, jeśli można porzucić bieżący formularz (brak zmian, zapisano je lub odrzucono)."""
+        if not self._has_unsaved_changes():
+            return True
+        question = (
+            f"Zapisać zmiany w notatce „{self.current_note.title}”?"
+            if self.current_note is not None
+            else "Zapisać nową notatkę?"
+        )
+        answer = messagebox.askyesnocancel("Niezapisane zmiany", question, parent=self.root)
+        if answer is None:
+            return False
+        if answer:
+            return self.save_note()
+        return True
+
+    def _restore_selection(self) -> None:
+        if self.current_note is not None and self.notes_tree.exists(str(self.current_note.id)):
+            self.notes_tree.selection_set(str(self.current_note.id))
+        else:
+            self.notes_tree.selection_remove(*self.notes_tree.selection())
 
     # --- pomocnicze ------------------------------------------------------------
 
@@ -209,11 +302,16 @@ class MainWindow:
         self._details_text.set(
             f"Utworzono: {format_timestamp(note.created_at)}   ·   Zmieniono: {format_timestamp(note.updated_at)}"
         )
+        self._update_buttons()
 
     def _clear_form(self) -> None:
         self.current_note = None
         self._set_form("", "")
         self._details_text.set("")
+        self._update_buttons()
+
+    def _update_buttons(self) -> None:
+        self.delete_button.state(["!disabled"] if self.current_note is not None else ["disabled"])
 
     def _set_form(self, title: str, content: str) -> None:
         self.title_entry.delete(0, tk.END)
