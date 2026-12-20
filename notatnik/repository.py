@@ -25,7 +25,11 @@ class NoteNotFoundError(LookupError):
 
 
 class NoteValidationError(ValueError):
-    """Dane notatki nie spełniają reguł walidacji."""
+    """Dane notatki nie spełniają reguł walidacji; field wskazuje błędne pole (title/content)."""
+
+    def __init__(self, message: str, field: str) -> None:
+        super().__init__(message)
+        self.field = field
 
 
 def utc_now() -> datetime:
@@ -105,11 +109,11 @@ class NoteRepository:
 def _validate(title: str, content: str) -> tuple[str, str]:
     clean_title = title.strip()
     if not clean_title:
-        raise NoteValidationError("Tytuł notatki nie może być pusty.")
+        raise NoteValidationError("Tytuł notatki nie może być pusty.", field="title")
     if len(clean_title) > MAX_TITLE_LENGTH:
-        raise NoteValidationError(f"Tytuł może mieć najwyżej {MAX_TITLE_LENGTH} znaków.")
+        raise NoteValidationError(f"Tytuł może mieć najwyżej {MAX_TITLE_LENGTH} znaków.", field="title")
     if not content.strip():
-        raise NoteValidationError("Treść notatki nie może być pusta.")
+        raise NoteValidationError("Treść notatki nie może być pusta.", field="content")
     return clean_title, content
 
 

@@ -9,10 +9,10 @@ from tkinter import messagebox, ttk
 
 from notatnik.gui.formatting import format_timestamp
 from notatnik.models import Note
-from notatnik.repository import NoteNotFoundError, NoteRepository
+from notatnik.repository import NoteNotFoundError, NoteRepository, NoteValidationError
 
 PADDING = 8
-EMPTY_LIST_HINT = "Brak notatek."
+EMPTY_LIST_HINT = "Brak notatek.\nKliknij „Nowa”, aby dodać pierwszą."
 
 
 class MainWindow:
@@ -29,6 +29,7 @@ class MainWindow:
         root.minsize(680, 420)
 
         self._build_layout()
+        self._bind_shortcuts()
         self.refresh_list()
 
     # --- API okna ---------------------------------------------------------------
@@ -99,7 +100,7 @@ class MainWindow:
         style = ttk.Style(self.root)
         list_background = style.lookup("Treeview", "fieldbackground") or "white"
         style.configure("EmptyHint.TLabel", foreground="gray", background=list_background)
-        self._empty_hint = ttk.Label(frame, text=EMPTY_LIST_HINT, style="EmptyHint.TLabel")
+        self._empty_hint = ttk.Label(frame, text=EMPTY_LIST_HINT, style="EmptyHint.TLabel", justify=tk.CENTER)
 
     def _build_form(self) -> None:
         frame = self.form_frame
@@ -125,6 +126,58 @@ class MainWindow:
         ttk.Label(frame, textvariable=self._details_text, foreground="gray").grid(
             row=4, column=0, sticky=tk.W, pady=(4, 0)
         )
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=5, column=0, sticky=tk.EW, pady=(PADDING, 0))
+        ttk.Button(buttons, text="Nowa (Ctrl+N)", command=self.new_note).pack(side=tk.LEFT)
+        ttk.Button(buttons, text="Zapisz (Ctrl+S)", command=self.save_note).pack(side=tk.RIGHT)
+
+    def _bind_shortcuts(self) -> None:
+        for sequence in ("<Control-n>", "<Control-N>"):
+            self.root.bind(sequence, lambda _event: self._run_shortcut(self.new_note))
+        for sequence in ("<Control-s>", "<Control-S>"):
+            self.root.bind(sequence, lambda _event: self._run_shortcut(self.save_note))
+
+    def _run_shortcut(self, action) -> str:
+        action()
+        return "break"
+
+    # --- akcje użytkownika ------------------------------------------------------
+
+    def new_note(self) -> None:
+        """Czyści formularz, aby wpisać nową notatkę."""
+        self.notes_tree.selection_remove(*self.notes_tree.selection())
+        self._clear_form()
+        self._details_text.set("Nowa notatka (jeszcze niezapisana)")
+        self.title_entry.focus_set()
+
+    def save_note(self) -> None:
+        """Dodaje nową notatkę albo zapisuje zmiany w otwartej."""
+        title = self.title_entry.get()
+        content = self.content_text.get("1.0", "end-1c")
+        try:
+            if self.current_note is None:
+                saved = self.repository.add(title, content)
+                message = f"Dodano notatkę „{saved.title}”."
+            else:
+                saved = self.repository.update(self.current_note.id, title, content)
+                message = f"Zapisano zmiany w notatce „{saved.title}”."
+        except NoteValidationError as error:
+            messagebox.showwarning("Nie można zapisać", str(error), parent=self.root)
+            self._focus_field(error.field)
+            return
+        except NoteNotFoundError:
+            messagebox.showwarning("Notatka", "Ta notatka została usunięta. Lista zostanie odświeżona.", parent=self.root)
+            self.refresh_list()
+            self._clear_form()
+            return
+        except sqlite3.Error as error:
+            self._show_error("Nie można zapisać notatki.", error)
+            return
+
+        self.refresh_list(select_id=saved.id)
+        self._show_note(saved)
+        self.set_status(message)
 
     # --- obsługa zdarzeń -------------------------------------------------------
 
@@ -168,6 +221,10 @@ class MainWindow:
         self.content_text.delete("1.0", tk.END)
         self.content_text.insert("1.0", content)
         self.content_text.edit_reset()
+
+    def _focus_field(self, field: str) -> None:
+        widget = self.title_entry if field == "title" else self.content_text
+        widget.focus_set()
 
     def _toggle_empty_hint(self, is_empty: bool) -> None:
         if is_empty:
