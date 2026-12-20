@@ -12,6 +12,7 @@ from notatnik.models import Note
 from notatnik.repository import NoteNotFoundError, NoteRepository, NoteValidationError
 
 PADDING = 8
+SEARCH_DELAY_MS = 250
 EMPTY_LIST_HINT = "Brak notatek.\nKliknij „Nowa”, aby dodać pierwszą."
 
 
@@ -23,6 +24,8 @@ class MainWindow:
         self._status_text = tk.StringVar()
         self._list_header = tk.StringVar(value="Notatki")
         self._details_text = tk.StringVar()
+        self._search_text = tk.StringVar()
+        self._search_job: str | None = None
 
         root.title(title)
         root.geometry("960x620")
@@ -40,9 +43,10 @@ class MainWindow:
         self._status_text.set(message)
 
     def refresh_list(self, select_id: int | None = None) -> None:
-        """Wczytuje notatki z bazy na nowo; opcjonalnie zaznacza wskazaną notatkę."""
+        """Wczytuje notatki z bazy na nowo (z uwzględnieniem wyszukiwania); opcjonalnie zaznacza notatkę."""
+        phrase = self._search_text.get().strip()
         try:
-            notes = self.repository.list_all()
+            notes = self.repository.search(phrase) if phrase else self.repository.list_all()
         except sqlite3.Error as error:
             self._show_error("Nie można wczytać listy notatek.", error)
             return
@@ -52,7 +56,12 @@ class MainWindow:
             self.notes_tree.insert(
                 "", tk.END, iid=str(note.id), values=(note.title, format_timestamp(note.updated_at))
             )
-        self._list_header.set(f"Notatki ({len(notes)})")
+        if phrase:
+            self._list_header.set(f"Wyniki wyszukiwania ({len(notes)})")
+            self._empty_hint.configure(text=f"Brak notatek zawierających\n„{phrase}”.")
+        else:
+            self._list_header.set(f"Notatki ({len(notes)})")
+            self._empty_hint.configure(text=EMPTY_LIST_HINT)
         self._toggle_empty_hint(is_empty=not notes)
 
         if select_id is not None and self.notes_tree.exists(str(select_id)):
@@ -81,11 +90,21 @@ class MainWindow:
     def _build_list_area(self) -> None:
         frame = self.list_frame
         frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(1, weight=1)
+        frame.rowconfigure(2, weight=1)
 
         ttk.Label(frame, textvariable=self._list_header, font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=2, sticky=tk.W, pady=(0, 4)
         )
+
+        search_frame = ttk.Frame(frame)
+        search_frame.grid(row=1, column=0, columnspan=2, sticky=tk.EW, pady=(0, 4))
+        search_frame.columnconfigure(1, weight=1)
+        ttk.Label(search_frame, text="Szukaj:").grid(row=0, column=0, padx=(0, 4))
+        self.search_entry = ttk.Entry(search_frame, textvariable=self._search_text)
+        self.search_entry.grid(row=0, column=1, sticky=tk.EW)
+        ttk.Button(search_frame, text="✕", width=3, command=self.clear_search).grid(row=0, column=2, padx=(4, 0))
+        self.search_entry.bind("<Escape>", lambda _event: self._run_shortcut(self.clear_search))
+        self._search_text.trace_add("write", lambda *_args: self._schedule_search())
 
         self.notes_tree = ttk.Treeview(frame, columns=("title", "updated"), show="headings", selectmode="browse")
         self.notes_tree.heading("title", text="Tytuł", anchor=tk.W)
@@ -95,8 +114,8 @@ class MainWindow:
         self.notes_tree.column("updated", width=date_width, minwidth=date_width, stretch=False)
         scrollbar = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=self.notes_tree.yview)
         self.notes_tree.configure(yscrollcommand=scrollbar.set)
-        self.notes_tree.grid(row=1, column=0, sticky=tk.NSEW)
-        scrollbar.grid(row=1, column=1, sticky=tk.NS)
+        self.notes_tree.grid(row=2, column=0, sticky=tk.NSEW)
+        scrollbar.grid(row=2, column=1, sticky=tk.NS)
         self.notes_tree.bind("<<TreeviewSelect>>", self._on_note_selected)
 
         style = ttk.Style(self.root)
@@ -143,6 +162,8 @@ class MainWindow:
         for sequence in ("<Control-s>", "<Control-S>"):
             self.root.bind(sequence, lambda _event: self._run_shortcut(self.save_note))
         self.notes_tree.bind("<Delete>", lambda _event: self._run_shortcut(self.delete_note))
+        for sequence in ("<Control-f>", "<Control-F>"):
+            self.root.bind(sequence, lambda _event: self._run_shortcut(self.focus_search))
 
     def _run_shortcut(self, action) -> str:
         action()
@@ -228,6 +249,16 @@ class MainWindow:
         self.refresh_list()
         self.set_status(f"Usunięto notatkę „{note.title}”.")
 
+    def focus_search(self) -> None:
+        self.search_entry.focus_set()
+        self.search_entry.select_range(0, tk.END)
+
+    def clear_search(self) -> None:
+        """Czyści frazę i od razu pokazuje wszystkie notatki."""
+        if self._search_text.get():
+            self._search_text.set("")
+        self._apply_search()
+
     def close(self) -> None:
         """Zamyka okno; przy niezapisanych zmianach pyta, co z nimi zrobić."""
         if self._confirm_discard_changes():
@@ -258,6 +289,21 @@ class MainWindow:
         self._show_note(note)
         if self._selected_note_id() != note.id:
             self.notes_tree.selection_set(str(note.id))
+
+    # --- wyszukiwanie ----------------------------------------------------------
+
+    def _schedule_search(self) -> None:
+        """Filtruje listę chwilę po ostatnim naciśnięciu klawisza, a nie przy każdym znaku."""
+        if self._search_job is not None:
+            self.root.after_cancel(self._search_job)
+        self._search_job = self.root.after(SEARCH_DELAY_MS, self._apply_search)
+
+    def _apply_search(self) -> None:
+        if self._search_job is not None:
+            self.root.after_cancel(self._search_job)
+            self._search_job = None
+        current_id = self.current_note.id if self.current_note is not None else None
+        self.refresh_list(select_id=current_id)
 
     # --- niezapisane zmiany ----------------------------------------------------
 
