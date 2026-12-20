@@ -24,3 +24,6 @@ config.ini
 *.swp
 .DS_Store
 Thumbs.db
+
+# Zrzuty ekranu z sesji roboczych
+zrzuty-ekranu/
